@@ -295,6 +295,139 @@ def _truncate(text: str, limit: int) -> str:
 _JSON_OBJECT_RE = re.compile(r"\{.*?\}", re.DOTALL)
 
 
+GOAL_OPTIMIZER_SYSTEM_PROMPT = (
+    "You optimize Hermes /goal prompts for autonomous agent runs. "
+    "Rewrite the user's rough goal into a clear, actionable goal that preserves "
+    "the user's intent and adds only helpful structure. Do not claim facts not "
+    "present in the prompt or provided context. Do not include secrets, tokens, "
+    "passwords, API keys, or credentials; replace any such values with [REDACTED]. "
+    "The optimized prompt should be ready to send as the first autonomous Hermes "
+    "turn after explicit user approval. Return only the optimized goal text — no "
+    "markdown wrapper, no explanation, and no leading /goal command."
+)
+
+GOAL_OPTIMIZER_USER_TEMPLATE = """Raw user goal prompt:
+{raw_prompt}
+
+Available Hermes skill context:
+{skills_context}
+
+Optimize the raw prompt for a development-heavy Hermes Agent workflow. The result should:
+- Preserve the user's original objective and constraints.
+- Explicitly tell Hermes to load and follow relevant skills before acting when the task matches them.
+- Include concrete discovery steps for vague references (current repo, branch, issues/PRs, TODOs, recent diffs, failing tests, and session context when relevant).
+- Include safety boundaries: do not merge, deploy, delete data, rotate secrets, spend money, or perform irreversible external writes unless the user explicitly asked for that or approval is obtained.
+- Include acceptance criteria and verification expectations, especially tests/lint/typecheck/builds for software-development tasks.
+- Include a concise final reporting format with changed files, commands run, results, blockers, and next required user decision.
+- State when to stop and ask the user instead of guessing.
+
+Return only the optimized goal text."""
+
+
+def parse_goal_optimize_args(args: str) -> Tuple[bool, str]:
+    """Return ``(optimize_requested, remaining_goal_text)`` for /goal args.
+
+    Supports ``/goal --optimize <prompt>``, ``/goal --optimise <prompt>``, and
+    ``/goal -o <prompt>``.  The flag is intentionally accepted only as the first
+    token so existing goal text containing the words "--optimize" later on is
+    not silently rewritten.
+    """
+    text = (args or "").strip()
+    if not text:
+        return False, ""
+    match = re.match(r"^(--optimi[sz]e|-o)(?:\s+|$)", text, flags=re.IGNORECASE)
+    if not match:
+        return False, text
+    return True, text[match.end():].strip()
+
+
+def _build_goal_optimizer_skill_context(max_chars: int = 12000) -> str:
+    """Build compact skill context for prompt optimization.
+
+    We reuse the normal system-prompt skill index so the optimizer sees the same
+    skill inventory Hermes would advertise to the work agent.  The optimizer's
+    job is not to load skills itself; it should shape the goal so the eventual
+    agent knows which relevant skills to load before acting.
+    """
+    try:
+        from agent.prompt_builder import build_skills_system_prompt
+        prompt = build_skills_system_prompt()
+    except Exception as exc:
+        logger.debug("goal optimizer: could not build skills prompt: %s", exc)
+        prompt = ""
+    if not prompt:
+        prompt = "No skill index was available. Still instruct Hermes to load relevant skills if the task implies them."
+    extra = (
+        "\n\nDevelopment-work emphasis: most optimized goals for this profile should "
+        "consider software-development skills such as hermes-agent for Hermes "
+        "configuration/code changes, test-driven-development for implementation "
+        "work, systematic-debugging for bug fixes, github-pr-workflow for PR work, "
+        "github-code-review for reviews, requesting-code-review for pre-merge checks, "
+        "and subagent-driven-development for larger plans. Mention relevant skill "
+        "names in the optimized goal only when they plausibly apply."
+    )
+    return _truncate(prompt + extra, max_chars)
+
+
+def build_goal_optimizer_messages(raw_prompt: str, *, skills_context: Optional[str] = None) -> List[Dict[str, str]]:
+    """Construct chat messages for the /goal prompt optimizer."""
+    raw = (raw_prompt or "").strip()
+    skill_text = skills_context if skills_context is not None else _build_goal_optimizer_skill_context()
+    return [
+        {"role": "system", "content": GOAL_OPTIMIZER_SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": GOAL_OPTIMIZER_USER_TEMPLATE.format(
+                raw_prompt=raw,
+                skills_context=skill_text or "(no skill context available)",
+            ),
+        },
+    ]
+
+
+def _extract_llm_text(resp: Any) -> str:
+    """Best-effort text extraction from chat-completions or Responses-style objects."""
+    try:
+        text = resp.choices[0].message.content
+        if isinstance(text, str):
+            return text.strip()
+    except Exception:
+        pass
+    text = getattr(resp, "output_text", None)
+    if isinstance(text, str):
+        return text.strip()
+    if isinstance(resp, str):
+        return resp.strip()
+    return ""
+
+
+def optimize_goal_prompt(raw_prompt: str, *, timeout: float = 60.0) -> str:
+    """Use the auxiliary prompt_optimizer task to rewrite a rough goal prompt."""
+    raw = (raw_prompt or "").strip()
+    if not raw:
+        raise ValueError("/goal --optimize requires goal text after the flag")
+    try:
+        from agent import auxiliary_client
+    except Exception as exc:  # pragma: no cover - import failure is environment-specific
+        raise RuntimeError(f"auxiliary client unavailable: {exc}") from exc
+
+    resp = auxiliary_client.call_llm(
+        task="prompt_optimizer",
+        messages=build_goal_optimizer_messages(raw),
+        temperature=0.2,
+        max_tokens=4096,
+        timeout=timeout,
+    )
+    optimized = _extract_llm_text(resp)
+    if not optimized:
+        raise RuntimeError("prompt optimizer returned an empty response")
+    # The optimizer is instructed not to include the command, but strip it if a
+    # model does anyway so approval starts the intended goal text, not a nested
+    # slash command.
+    optimized = re.sub(r"^/goal\s+", "", optimized.strip(), flags=re.IGNORECASE)
+    return optimized.strip()
+
+
 def _goal_judge_max_tokens() -> int:
     """Resolve auxiliary.goal_judge.max_tokens, falling back to the default.
 
@@ -759,4 +892,7 @@ __all__ = [
     "save_goal",
     "clear_goal",
     "judge_goal",
+    "parse_goal_optimize_args",
+    "build_goal_optimizer_messages",
+    "optimize_goal_prompt",
 ]

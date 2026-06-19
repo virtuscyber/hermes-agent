@@ -11113,30 +11113,150 @@ class GatewayRunner:
                 logger.debug("goal clear: pending continuation cleanup failed: %s", exc)
             return t("gateway.goal_cleared") if had else t("gateway.no_active_goal")
 
-        # Otherwise — treat the remaining text as the new goal.
-        try:
-            state = mgr.set(args)
-        except ValueError as exc:
-            return t("gateway.goal.invalid", error=str(exc))
+        def _make_goal_kickoff_event(goal_text: str) -> MessageEvent:
+            """Build the synthetic first-turn event for a newly set goal."""
+            return MessageEvent(
+                text=goal_text,
+                message_type=MessageType.TEXT,
+                source=event.source,
+                message_id=event.message_id,
+                channel_prompt=event.channel_prompt,
+            )
 
-        # Queue the goal text as an immediate first turn so the agent
-        # starts making progress. The post-turn hook takes over after.
-        adapter = self.adapters.get(event.source.platform) if event.source else None
-        _quick_key = self._session_key_for_source(event.source) if event.source else None
-        if adapter and _quick_key:
+        def _set_goal_and_enqueue(goal_text: str) -> str:
+            """Persist a goal and queue its first turn for this gateway session.
+
+            This is used by in-band /goal command handling. BasePlatformAdapter
+            owns the current message-processing task and will drain the pending
+            kickoff after the command acknowledgment is delivered.
+            """
             try:
-                kickoff_event = MessageEvent(
-                    text=state.goal,
-                    message_type=MessageType.TEXT,
-                    source=event.source,
-                    message_id=event.message_id,
-                    channel_prompt=event.channel_prompt,
-                )
-                self._enqueue_fifo(_quick_key, kickoff_event, adapter)
-            except Exception as exc:
-                logger.debug("goal kickoff enqueue failed: %s", exc)
+                state = mgr.set(goal_text)
+            except ValueError as exc:
+                return t("gateway.goal.invalid", error=str(exc))
 
-        return t("gateway.goal.set", budget=state.max_turns, goal=state.goal)
+            # Queue the goal text as an immediate first turn so the agent
+            # starts making progress. The post-turn hook takes over after.
+            adapter = self.adapters.get(event.source.platform) if event.source else None
+            _quick_key = self._session_key_for_source(event.source) if event.source else None
+            if adapter and _quick_key:
+                try:
+                    self._enqueue_fifo(_quick_key, _make_goal_kickoff_event(state.goal), adapter)
+                except Exception as exc:
+                    logger.debug("goal kickoff enqueue failed: %s", exc)
+
+            return t("gateway.goal.set", budget=state.max_turns, goal=state.goal)
+
+        async def _set_goal_and_start_background(goal_text: str) -> str:
+            """Persist a goal and actively start its first turn.
+
+            Slash-confirm button callbacks run outside BasePlatformAdapter's
+            normal message-processing task, so merely placing the kickoff event
+            in adapter._pending_messages leaves it stranded. Dispatch through
+            adapter.handle_message() instead; if the approval arrived via the
+            textual /approve fallback while a command task is active, the adapter
+            will queue it and the command task will drain it normally.
+            """
+            try:
+                state = mgr.set(goal_text)
+            except ValueError as exc:
+                return t("gateway.goal.invalid", error=str(exc))
+
+            adapter = self.adapters.get(event.source.platform) if event.source else None
+            _quick_key = self._session_key_for_source(event.source) if event.source else None
+            started = False
+            if adapter and _quick_key:
+                kickoff_event = _make_goal_kickoff_event(state.goal)
+                try:
+                    handle_message = getattr(adapter, "handle_message", None)
+                    if callable(handle_message):
+                        await handle_message(kickoff_event)
+                        started = True
+                    else:
+                        self._enqueue_fifo(_quick_key, kickoff_event, adapter)
+                except Exception as exc:
+                    logger.warning("goal kickoff dispatch failed; queued fallback: %s", exc, exc_info=True)
+                    try:
+                        self._enqueue_fifo(_quick_key, kickoff_event, adapter)
+                    except Exception as enqueue_exc:
+                        logger.debug("goal kickoff fallback enqueue failed: %s", enqueue_exc)
+
+            result = t("gateway.goal.set", budget=state.max_turns, goal=state.goal)
+            if started:
+                result += "\n\n▶️ Starting optimized goal run now."
+            return result
+
+        try:
+            from hermes_cli import goals as _goal_helpers
+            optimize_requested, raw_goal = _goal_helpers.parse_goal_optimize_args(args)
+        except Exception as exc:
+            logger.debug("goal optimizer arg parsing unavailable: %s", exc)
+            optimize_requested, raw_goal = False, args
+
+        if optimize_requested:
+            if not raw_goal:
+                return "Usage: /goal --optimize <goal prompt>"
+            cfg = self._read_user_config()
+            optimizer_cfg = cfg.get("prompt_optimizer") if isinstance(cfg, dict) else None
+            if isinstance(optimizer_cfg, dict) and optimizer_cfg.get("enabled") is False:
+                return "Prompt optimization is disabled (`prompt_optimizer.enabled: false`)."
+
+            try:
+                optimized_goal = await asyncio.to_thread(_goal_helpers.optimize_goal_prompt, raw_goal)
+            except Exception as exc:
+                logger.warning("goal prompt optimizer failed: %s", exc, exc_info=True)
+                return f"❌ /goal --optimize failed: {exc}"
+
+            optimized_goal = (optimized_goal or "").strip()
+            if not optimized_goal:
+                return "❌ /goal --optimize failed: optimizer returned an empty prompt."
+
+            approval_required = True
+            if isinstance(optimizer_cfg, dict):
+                if "approval_required" in optimizer_cfg:
+                    approval_required = bool(optimizer_cfg.get("approval_required"))
+                elif "preview_required" in optimizer_cfg:
+                    approval_required = bool(optimizer_cfg.get("preview_required"))
+
+            if not approval_required:
+                return _set_goal_and_enqueue(optimized_goal)
+
+            async def _on_goal_optimize_confirm(choice: str):
+                if choice == "cancel":
+                    return "🟡 /goal --optimize cancelled. Optimized goal was not sent."
+                result = await _set_goal_and_start_background(optimized_goal)
+                if choice == "always":
+                    result += (
+                        "\n\nℹ️ Optimized goals still require approval by default; "
+                        "`Always Approve` is treated as approval for this run only."
+                    )
+                return result
+
+            prompt_message = (
+                "⚠️ **Confirm /goal --optimize**\n\n"
+                "Hermes optimized your rough goal prompt. Review it before it is "
+                "sent as the autonomous goal.\n\n"
+                "**Original prompt:**\n"
+                f"> {raw_goal}\n\n"
+                "**Optimized goal to send:**\n"
+                "```\n"
+                f"{optimized_goal}\n"
+                "```\n\n"
+                "Choose **Approve Once** to start this optimized goal, or **Cancel** "
+                "to leave the session unchanged.\n"
+                "_Text fallback: reply `/approve` or `/cancel`. `Always Approve` "
+                "acts as approve-once for optimized goals._"
+            )
+            return await self._request_slash_confirm(
+                event=event,
+                command="goal --optimize",
+                title="/goal --optimize",
+                message=prompt_message,
+                handler=_on_goal_optimize_confirm,
+            )
+
+        # Otherwise — treat the remaining text as the new goal.
+        return _set_goal_and_enqueue(args)
 
     async def _handle_subgoal_command(self, event: "MessageEvent") -> str:
         """Handle /subgoal for gateway platforms (mirror of CLI handler).
